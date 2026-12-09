@@ -606,6 +606,33 @@ on the running service. Paste either into
 viewer at the running endpoint) for interactive docs; there's no bundled
 Swagger UI in the binaries themselves to keep them dependency-free.
 
+### Admin access (Tailscale gate)
+
+By default `/admin` (and everything under `/admin/`) trusts the network path,
+as it always has. Setting `ADMIN_AUTH=tailscale` makes the aggregator itself
+require a Tailscale identity: the caller's address is resolved through
+`tailscaled`'s local whois API over its unix socket, and only a tailnet user
+gets in. This is the same approach as [wz-auth](https://github.com/winarto)
+uses for nginx `auth_request`, built into the aggregator: **Tailscale is the
+only provider** — there is deliberately no Clerk/JWT fallback. Non-admin
+endpoints (`/enroll`, `/report`, companion transports, `/widgets/*`,
+`/healthz`) are unaffected; agents and companions keep authenticating with
+their own `X-Agent-ID` + bearer token.
+
+The page header shows the resolved identity (email) once the gate admits
+you. A denied request gets a plain `401 Tailscale identity required`.
+
+When the aggregator runs in a container, mount `tailscaled`'s socket
+(read-only) — e.g.
+`/var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock:ro`
+in `docker-compose.aggregator.yml` (commented out there by default, since
+most hosts don't run Tailscale). Behind nginx, set `X-Real-IP` (or
+`X-Forwarded-For`) to the real client; the aggregator only honors those
+headers from peers listed in `ADMIN_TRUSTED_PROXIES` (loopback, RFC1918 and
+ULA by default), so a direct caller cannot spoof the identity to look up.
+Requests that reach the aggregator directly over the tailnet need no proxy
+at all.
+
 ## Configuration
 
 All configuration is via environment variables; defaults match the mounts
@@ -641,6 +668,11 @@ in `docker-compose.yml`.
 | `TELEGRAM_APPLY_BUTTONS` | `true` | Long-polls the bot for *Apply all updates* button presses; also needs `ADMIN_APPLY_SHARED_SECRET` and the same bot/chat as the agents |
 | `TELEGRAM_APPLY_USER_IDS` | unset | Comma-separated Telegram user IDs allowed to press the apply button (empty: any member of `TELEGRAM_CHAT_ID`) |
 | `ADMIN_APPLY_SHARED_SECRET` | unset | Enables `POST /admin/agents/{id}/apply` when set (disabled/`501` otherwise) — see [Triggering updates](#triggering-updates-companion) |
+| `ADMIN_AUTH` | `none` | `/admin` gate: `none` trusts the network path; `tailscale` requires the caller to resolve to a tailnet user via tailscaled's whois API (Tailscale only, no Clerk/JWT fallback) — see [Admin access](#admin-access-tailscale-gate) |
+| `TAILSCALED_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled unix socket used by `ADMIN_AUTH=tailscale` |
+| `TAILNET_PREFIXES` | `100.64.0.0/10,fd7a:115c:a1e0::/48` | Address ranges eligible for whois lookup |
+| `TAILSCALE_AUTH_TIMEOUT` | `3s` | Timeout for each whois call |
+| `ADMIN_TRUSTED_PROXIES` | loopback + RFC1918 + ULA | Peers whose `X-Real-IP`/`X-Forwarded-For` headers the `/admin` gate honors (nginx, Docker bridge) |
 | `OFFLINE_ALERT_AFTER` | `5m` | Seeds the /admin fleet-wide grace period and switch on first start (`0` seeds switched-off) — afterwards the page is the source of truth, see [Offline alerts](#offline-alerts) |
 | `SELF_UPDATE_CHECK_INTERVAL` | `24h` | How often to check GitHub for a newer update-detector release — see [Self-updating update-detector](#self-updating-update-detector) |
 | `SELF_UPDATE_CHANNEL` | `release` | Minimum release stage to surface as "available": `alpha`, `beta`, `rc`, or `release` — see [Self-updating update-detector](#self-updating-update-detector) |

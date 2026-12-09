@@ -4,12 +4,25 @@ package aggregatorconfig
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"update-detector/internal/version"
+)
+
+const (
+	defaultTailscaledSocket = "/var/run/tailscale/tailscaled.sock"
+	// Same tailnet ranges wz-auth defaults to: Tailscale's IPv4 CGNAT block
+	// and its IPv6 ULA.
+	defaultTailnetPrefixes = "100.64.0.0/10,fd7a:115c:a1e0::/48"
+	// Peers whose forwarded-IP headers are honored by the /admin gate:
+	// loopback, RFC1918 and IPv6 ULA cover nginx on the same host and the
+	// Docker bridge it proxies through. Tailnet addresses are deliberately
+	// NOT here -- a tailnet peer is resolved by its own address.
+	defaultAdminTrustedProxies = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7"
 )
 
 type Config struct {
@@ -41,6 +54,26 @@ type Config struct {
 	// reverse-proxy (e.g. Authentik) after successful auth; the aggregator
 	// checks it independently rather than trusting the proxy alone.
 	AdminApplySharedSecret string
+
+	// AdminAuth selects how /admin authenticates: "none" (the default,
+	// historical behavior -- the network path alone is trusted) or
+	// "tailscale", which requires the caller's address to resolve to a
+	// tailnet user via tailscaled's whois API. Tailscale is the only
+	// provider; this is the update-detector equivalent of wz-auth's
+	// tailscale resolver, deliberately without a Clerk/JWT fallback.
+	AdminAuth string
+	// TailscaledSocket is the tailscaled unix socket used by
+	// AdminAuth=tailscale.
+	TailscaledSocket string
+	// TailnetPrefixes are the address ranges eligible for whois lookup.
+	TailnetPrefixes []netip.Prefix
+	// TailscaleAuthTimeout bounds each whois call.
+	TailscaleAuthTimeout time.Duration
+	// AdminTrustedProxies are the peers whose X-Real-IP / X-Forwarded-For
+	// headers the /admin gate honors (nginx in front of the aggregator,
+	// a Docker bridge, ...). Requests from anywhere else are resolved by
+	// their own peer address, so a client cannot choose its identity.
+	AdminTrustedProxies []netip.Prefix
 
 	// SelfUpdateCheckInterval controls how often the aggregator checks
 	// GitHub for a newer update-detector release (see
@@ -87,6 +120,27 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	adminAuth := getEnv("ADMIN_AUTH", "none")
+	switch adminAuth {
+	case "none", "tailscale":
+	default:
+		return Config{}, fmt.Errorf("invalid ADMIN_AUTH %q (want none or tailscale)", adminAuth)
+	}
+	tailnetPrefixes, err := parsePrefixList("TAILNET_PREFIXES", defaultTailnetPrefixes)
+	if err != nil {
+		return Config{}, err
+	}
+	adminTrustedProxies, err := parsePrefixList("ADMIN_TRUSTED_PROXIES", defaultAdminTrustedProxies)
+	if err != nil {
+		return Config{}, err
+	}
+	tailscaleAuthTimeout, err := parseDuration("TAILSCALE_AUTH_TIMEOUT", "3s")
+	if err != nil {
+		return Config{}, err
+	}
+	if tailscaleAuthTimeout <= 0 {
+		return Config{}, fmt.Errorf("TAILSCALE_AUTH_TIMEOUT must be positive")
+	}
 
 	return Config{
 		ListenAddr:   getEnv("LISTEN_ADDR", ":8080"),
@@ -99,6 +153,12 @@ func Load() (Config, error) {
 		TelegramApplyUserIDs: telegramApplyUserIDs,
 
 		AdminApplySharedSecret: os.Getenv("ADMIN_APPLY_SHARED_SECRET"),
+
+		AdminAuth:            adminAuth,
+		TailscaledSocket:     getEnv("TAILSCALED_SOCKET", defaultTailscaledSocket),
+		TailnetPrefixes:      tailnetPrefixes,
+		TailscaleAuthTimeout: tailscaleAuthTimeout,
+		AdminTrustedProxies:  adminTrustedProxies,
 
 		SelfUpdateCheckInterval: selfUpdateCheckInterval,
 		SelfUpdateChannel:       selfUpdateChannel,
@@ -166,6 +226,30 @@ func parseIDList(key string) ([]int64, error) {
 		ids = append(ids, id)
 	}
 	return ids, nil
+}
+
+// parsePrefixList reads a comma-separated CIDR list, falling back to
+// fallback when the variable is unset or empty. An empty result is an error:
+// a gate with no tailnet (or no trusted proxy) range could never admit
+// anyone, which is a misconfiguration worth failing fast on.
+func parsePrefixList(key, fallback string) ([]netip.Prefix, error) {
+	raw := getEnv(key, fallback)
+	var out []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s value %q: %w", key, part, err)
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("%s must contain at least one CIDR", key)
+	}
+	return out, nil
 }
 
 func parseBool(key string, fallback bool) (bool, error) {

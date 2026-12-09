@@ -238,6 +238,8 @@ paths:
                     type: string
                   action_id:
                     type: string
+        "401":
+          description: Tailscale identity required (only when ADMIN_AUTH=tailscale)
 
   /admin/agents/{id}/output/stream:
     get:
@@ -271,6 +273,8 @@ paths:
                     type: string
                   line:
                     type: string
+        "401":
+          description: Tailscale identity required (only when ADMIN_AUTH=tailscale)
 
   /admin:
     get:
@@ -279,8 +283,11 @@ paths:
         Lists agents by Pending/Approved/Rejected with Approve/Reject/Revoke
         form actions, a fleet-wide alert strip, and a 🔔 Notifications link
         to the per-host Telegram settings page. No authentication of its
-        own — keep on a private network or behind your own reverse-proxy
-        auth.
+        own by default — keep on a private network or behind your own
+        reverse-proxy auth. With ADMIN_AUTH=tailscale the aggregator instead
+        requires the caller to resolve to a tailnet user via tailscaled's
+        local whois API (Tailscale only, no Clerk/JWT fallback), and answers
+        401 otherwise.
       operationId: getAdminPage
       responses:
         "200":
@@ -289,6 +296,8 @@ paths:
             text/html:
               schema:
                 type: string
+        "401":
+          description: Tailscale identity required (only when ADMIN_AUTH=tailscale)
 
   /admin/agents/{id}/approve:
     post:

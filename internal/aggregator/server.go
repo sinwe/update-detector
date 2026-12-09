@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,6 +46,14 @@ type Server struct {
 	// endpoint is disabled (501) -- this higher-stakes capability is
 	// opt-in, unlike the rest of /admin which trusts the network path.
 	adminApplySecret string
+	// adminWhoIs, when non-nil, gates every /admin route behind a Tailscale
+	// identity (ADMIN_AUTH=tailscale): the caller's address must resolve to
+	// a tailnet user via tailscaled's whois API. adminTrustedProxies lists
+	// the peers whose forwarded-IP headers are honored. Nil keeps the
+	// historical behavior of trusting the network path. See
+	// SetAdminTailscaleAuth.
+	adminWhoIs          TailscaleWhoIs
+	adminTrustedProxies []netip.Prefix
 	// selfUpdate is nil when self-update version checking is disabled
 	// (or, in tests, simply not exercised) -- every read of it must be
 	// nil-checked, never assumed non-nil.
@@ -121,7 +130,20 @@ func NewServerWithAdminHub(shutdownCtx context.Context, registry *Registry, hub 
 	return s
 }
 
-func (s *Server) Handler() http.Handler { return s.mux }
+func (s *Server) Handler() http.Handler {
+	if s.adminWhoIs == nil {
+		return s.mux
+	}
+	// Gate the whole /admin surface in one place (rather than wrapping each
+	// registration) so a future /admin route can't be added ungated.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/admin" || strings.HasPrefix(r.URL.Path, "/admin/") {
+			s.adminOnly(s.mux).ServeHTTP(w, r)
+			return
+		}
+		s.mux.ServeHTTP(w, r)
+	})
+}
 
 // SetAlertInfo tells the admin page how to describe fleet-wide offline
 // alerts: after how long down they fire, and through which channels.
@@ -919,6 +941,9 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	data := adminPageData{AggregatorVersion: version.Version}
+	if id, ok := adminIdentityFromContext(r.Context()); ok {
+		data.AdminUser = id.Email
+	}
 	data.AlertState, data.AlertDetail = s.alertSummary()
 	data.AlertsLive = s.alertsLive()
 	data.AlertEnabled, data.AlertAfter = s.alertControls()

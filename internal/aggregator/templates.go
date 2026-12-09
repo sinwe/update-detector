@@ -133,6 +133,10 @@ type adminPageData struct {
 	AlertsLive   bool
 	AlertEnabled bool
 	AlertAfter   string
+	// AdminUser is the Tailscale identity (email) the /admin gate
+	// resolved, or "" when ADMIN_AUTH=none -- shown in the header so an
+	// operator can tell which tailnet user they're acting as.
+	AdminUser                   string
 	Pending                     []agentView
 	Approved                    []agentView
 	Rejected                    []agentView
@@ -568,6 +572,7 @@ const adminTemplateSrc = `<!DOCTYPE html>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 11-6.219-8.56"/><polyline points="21 3 21 9 15 9"/><path d="M12 8v4l3 3"/></svg>
         Update Detector
         <span class="version-badge">{{.AggregatorVersion}}</span>
+        {{if .AdminUser}}<span class="version-badge" title="Tailscale identity">{{.AdminUser}}</span>{{end}}
       </h1>
     </div>
 

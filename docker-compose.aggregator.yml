@@ -39,6 +39,15 @@ services:
       # auth (e.g. Authentik) and have it inject this header; the
       # aggregator checks it independently either way. See README.
       - ADMIN_APPLY_SHARED_SECRET=${ADMIN_APPLY_SHARED_SECRET:-}
+      # Optional Tailscale-only identity gate for /admin (see
+      # docs/reference.md "Admin access"). "none" (the default) trusts the
+      # network path; "tailscale" resolves the caller via tailscaled's
+      # whois API. No Clerk/JWT provider is wired in.
+      - ADMIN_AUTH=${ADMIN_AUTH:-}
+      - TAILSCALED_SOCKET=${TAILSCALED_SOCKET:-}
+      - TAILNET_PREFIXES=${TAILNET_PREFIXES:-}
+      - TAILSCALE_AUTH_TIMEOUT=${TAILSCALE_AUTH_TIMEOUT:-}
+      - ADMIN_TRUSTED_PROXIES=${ADMIN_TRUSTED_PROXIES:-}
       # Offline/recovery Telegram alerts: how long a host must stay
       # disconnected before notifying (0 disables). Default 5m.
       - OFFLINE_ALERT_AFTER=${OFFLINE_ALERT_AFTER:-}
@@ -46,6 +55,11 @@ services:
       - "9090:8080"
     volumes:
       - update-aggregator-data:/var/lib/update-aggregator
+      # Optional: only needed for ADMIN_AUTH=tailscale. Mount tailscaled's
+      # socket read-only so the aggregator can resolve tailnet identities.
+      # Docker creates a directory if the host path is missing, so leave
+      # this commented out on hosts without Tailscale.
+      # - /var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock:ro
 
 volumes:
   update-aggregator-data:
