@@ -609,29 +609,60 @@ Swagger UI in the binaries themselves to keep them dependency-free.
 ### Admin access (Tailscale gate)
 
 By default `/admin` (and everything under `/admin/`) trusts the network path,
-as it always has. Setting `ADMIN_AUTH=tailscale` makes the aggregator itself
-require a Tailscale identity: the caller's address is resolved through
-`tailscaled`'s local whois API over its unix socket, and only a tailnet user
-gets in. This is the same approach as [wz-auth](https://github.com/winarto)
-uses for nginx `auth_request`, built into the aggregator: **Tailscale is the
-only provider** — there is deliberately no Clerk/JWT fallback. Non-admin
-endpoints (`/enroll`, `/report`, companion transports, `/widgets/*`,
-`/healthz`) are unaffected; agents and companions keep authenticating with
-their own `X-Agent-ID` + bearer token.
+as it always has. `ADMIN_AUTH` turns on a Tailscale identity requirement with
+**Tailscale as the only provider** — there is deliberately no Clerk/JWT
+fallback:
+
+- `ADMIN_AUTH=tailscale` makes the aggregator resolve the caller's address
+  itself through `tailscaled`'s local whois API over its unix socket (the
+  same approach [wz-auth](https://github.com/winarto) uses).
+- `ADMIN_AUTH=wz-auth` reuses an already-running wz-auth instance: the
+  aggregator reads the `X-Auth-*` headers nginx forwards after a successful
+  `auth_request`, and rejects anything whose provider isn't `tailscale`.
+  This is the lower-friction option when wz-auth is already deployed.
+
+Non-admin endpoints (`/enroll`, `/report`, companion transports,
+`/widgets/*`, `/healthz`) are unaffected; agents and companions keep
+authenticating with their own `X-Agent-ID` + bearer token.
 
 The page header shows the resolved identity (email) once the gate admits
 you. A denied request gets a plain `401 Tailscale identity required`.
 
+Behind nginx, the gate needs the real client address (`X-Real-IP` or
+`X-Forwarded-For`) for the whois mode, and the identity headers for wz-auth
+mode; the aggregator only honors those from peers listed in
+`ADMIN_TRUSTED_PROXIES` (loopback, RFC1918 and ULA by default), so a direct
+caller cannot spoof the identity. A minimal wz-auth wiring:
+
+```nginx
+location = /auth-check {
+    internal;
+    proxy_pass http://127.0.0.1:18080/check;
+    proxy_set_header X-WZ-Client-IP $remote_addr;
+    proxy_pass_request_body off;
+    proxy_set_header Content-Length "";
+}
+
+location / {
+    auth_request /auth-check;
+    auth_request_set $auth_provider $upstream_http_x_auth_provider;
+    auth_request_set $auth_subject  $upstream_http_x_auth_subject;
+    auth_request_set $auth_email    $upstream_http_x_auth_email;
+    auth_request_set $auth_name     $upstream_http_x_auth_name;
+    proxy_set_header X-Auth-Provider $auth_provider;
+    proxy_set_header X-Auth-Subject  $auth_subject;
+    proxy_set_header X-Auth-Email    $auth_email;
+    proxy_set_header X-Auth-Name     $auth_name;
+    proxy_pass http://127.0.0.1:9090;
+}
+```
+
 When the aggregator runs in a container, mount `tailscaled`'s socket
-(read-only) — e.g.
+(read-only) for `ADMIN_AUTH=tailscale` — e.g.
 `/var/run/tailscale/tailscaled.sock:/var/run/tailscale/tailscaled.sock:ro`
 in `docker-compose.aggregator.yml` (commented out there by default, since
-most hosts don't run Tailscale). Behind nginx, set `X-Real-IP` (or
-`X-Forwarded-For`) to the real client; the aggregator only honors those
-headers from peers listed in `ADMIN_TRUSTED_PROXIES` (loopback, RFC1918 and
-ULA by default), so a direct caller cannot spoof the identity to look up.
-Requests that reach the aggregator directly over the tailnet need no proxy
-at all.
+most hosts don't run Tailscale). `ADMIN_AUTH=wz-auth` needs no socket mount:
+it only consumes headers.
 
 ## Configuration
 
@@ -668,7 +699,7 @@ in `docker-compose.yml`.
 | `TELEGRAM_APPLY_BUTTONS` | `true` | Long-polls the bot for *Apply all updates* button presses; also needs `ADMIN_APPLY_SHARED_SECRET` and the same bot/chat as the agents |
 | `TELEGRAM_APPLY_USER_IDS` | unset | Comma-separated Telegram user IDs allowed to press the apply button (empty: any member of `TELEGRAM_CHAT_ID`) |
 | `ADMIN_APPLY_SHARED_SECRET` | unset | Enables `POST /admin/agents/{id}/apply` when set (disabled/`501` otherwise) — see [Triggering updates](#triggering-updates-companion) |
-| `ADMIN_AUTH` | `none` | `/admin` gate: `none` trusts the network path; `tailscale` requires the caller to resolve to a tailnet user via tailscaled's whois API (Tailscale only, no Clerk/JWT fallback) — see [Admin access](#admin-access-tailscale-gate) |
+| `ADMIN_AUTH` | `none` | `/admin` gate: `none` trusts the network path; `tailscale` resolves the caller via tailscaled's whois API; `wz-auth` trusts `X-Auth-*` headers from a running wz-auth via nginx. Both authenticated modes are Tailscale-only, no Clerk/JWT fallback — see [Admin access](#admin-access-tailscale-gate) |
 | `TAILSCALED_SOCKET` | `/var/run/tailscale/tailscaled.sock` | tailscaled unix socket used by `ADMIN_AUTH=tailscale` |
 | `TAILNET_PREFIXES` | `100.64.0.0/10,fd7a:115c:a1e0::/48` | Address ranges eligible for whois lookup |
 | `TAILSCALE_AUTH_TIMEOUT` | `3s` | Timeout for each whois call |

@@ -54,6 +54,11 @@ type Server struct {
 	// SetAdminTailscaleAuth.
 	adminWhoIs          TailscaleWhoIs
 	adminTrustedProxies []netip.Prefix
+	// adminTrustHeaders selects the header-based variant instead: identity
+	// comes from X-Auth-* headers forwarded by wz-auth through nginx, again
+	// only from adminTrustedProxies peers, and again tailscale-only. See
+	// SetAdminWZAuthHeaders.
+	adminTrustHeaders bool
 	// selfUpdate is nil when self-update version checking is disabled
 	// (or, in tests, simply not exercised) -- every read of it must be
 	// nil-checked, never assumed non-nil.
@@ -131,7 +136,7 @@ func NewServerWithAdminHub(shutdownCtx context.Context, registry *Registry, hub 
 }
 
 func (s *Server) Handler() http.Handler {
-	if s.adminWhoIs == nil {
+	if s.adminWhoIs == nil && !s.adminTrustHeaders {
 		return s.mux
 	}
 	// Gate the whole /admin surface in one place (rather than wrapping each

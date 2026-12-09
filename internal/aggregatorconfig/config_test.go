@@ -46,6 +46,17 @@ func TestLoadAdminAuthDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadAdminWZAuth(t *testing.T) {
+	t.Setenv("ADMIN_AUTH", "wz-auth")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.AdminAuth != "wz-auth" {
+		t.Errorf("AdminAuth = %q, want wz-auth", cfg.AdminAuth)
+	}
+}
+
 func TestLoadAdminAuthInvalid(t *testing.T) {
 	t.Setenv("ADMIN_AUTH", "clerk")
 	if _, err := Load(); err == nil {

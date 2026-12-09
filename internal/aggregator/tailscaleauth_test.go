@@ -183,3 +183,57 @@ func TestAdminTailscaleGate(t *testing.T) {
 		}
 	})
 }
+
+func TestAdminWZAuthHeaderGate(t *testing.T) {
+	s, _ := newTestServer(t)
+	s.SetAdminWZAuthHeaders(mustPrefixes(t, "127.0.0.0/8"))
+
+	get := func(remoteAddr string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/admin", nil)
+		req.RemoteAddr = remoteAddr
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		s.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+	tailscaleHeaders := map[string]string{
+		"X-Auth-Provider": "tailscale",
+		"X-Auth-Subject":  "42",
+		"X-Auth-Email":    "operator@example.com",
+		"X-Auth-Name":     "Operator",
+	}
+
+	t.Run("tailscale identity from trusted proxy allowed", func(t *testing.T) {
+		rec := get("127.0.0.1:5555", tailscaleHeaders)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("got %d, want 200 (body %s)", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "operator@example.com") {
+			t.Error("admin page does not show the forwarded identity")
+		}
+	})
+
+	t.Run("clerk identity rejected", func(t *testing.T) {
+		headers := map[string]string{
+			"X-Auth-Provider": "clerk",
+			"X-Auth-Email":    "someone@example.com",
+		}
+		if rec := get("127.0.0.1:5555", headers); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("got %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("missing headers denied", func(t *testing.T) {
+		if rec := get("127.0.0.1:5555", nil); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("got %d, want 401", rec.Code)
+		}
+	})
+
+	t.Run("untrusted peer cannot spoof headers", func(t *testing.T) {
+		if rec := get("192.168.1.50:1234", tailscaleHeaders); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("got %d, want 401", rec.Code)
+		}
+	})
+}

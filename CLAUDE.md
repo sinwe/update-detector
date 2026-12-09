@@ -51,7 +51,7 @@ Key packages:
 - `internal/companion` — `Applier` interface (`applier.go`), platform appliers (apt/dnf/brew/Windows Update), self-update, output streaming
 - `internal/config` / `internal/aggregatorconfig` — env-based config with host-mount defaults
 - `internal/agentstream` — SSE client used by both agent and companion (exactly one connection/host, server-side arbitration in `internal/aggregator`'s CompanionHub)
-- `internal/aggregator` — dashboard/registry/presence/SSE hub; `/admin` is optionally gated by Tailscale identity (`tailscaleauth.go`, `ADMIN_AUTH=tailscale`; Tailscale only, no Clerk/JWT fallback), while agent/companion endpoints use `X-Agent-ID` + bearer tokens
+- `internal/aggregator` — dashboard/registry/presence/SSE hub; `/admin` is optionally gated by Tailscale identity (`tailscaleauth.go`: `ADMIN_AUTH=tailscale` does whois directly, `ADMIN_AUTH=wz-auth` trusts `X-Auth-*` headers from a running wz-auth via a trusted proxy — Tailscale only, no Clerk/JWT fallback), while agent/companion endpoints use `X-Agent-ID` + bearer tokens
 - `internal/notifier` / `internal/state` / `internal/version` — Telegram fanning, diff/persistence, `Version` var via ldflags
 
 ## Platform / Build Tags

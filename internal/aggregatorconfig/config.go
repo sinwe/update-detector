@@ -56,11 +56,12 @@ type Config struct {
 	AdminApplySharedSecret string
 
 	// AdminAuth selects how /admin authenticates: "none" (the default,
-	// historical behavior -- the network path alone is trusted) or
+	// historical behavior -- the network path alone is trusted),
 	// "tailscale", which requires the caller's address to resolve to a
-	// tailnet user via tailscaled's whois API. Tailscale is the only
-	// provider; this is the update-detector equivalent of wz-auth's
-	// tailscale resolver, deliberately without a Clerk/JWT fallback.
+	// tailnet user via tailscaled's whois API, or "wz-auth", which reads
+	// the X-Auth-* headers nginx forwards from an already-running wz-auth
+	// instance. Both authenticated modes are Tailscale-only: there is
+	// deliberately no Clerk/JWT fallback.
 	AdminAuth string
 	// TailscaledSocket is the tailscaled unix socket used by
 	// AdminAuth=tailscale.
@@ -122,9 +123,9 @@ func Load() (Config, error) {
 	}
 	adminAuth := getEnv("ADMIN_AUTH", "none")
 	switch adminAuth {
-	case "none", "tailscale":
+	case "none", "tailscale", "wz-auth":
 	default:
-		return Config{}, fmt.Errorf("invalid ADMIN_AUTH %q (want none or tailscale)", adminAuth)
+		return Config{}, fmt.Errorf("invalid ADMIN_AUTH %q (want none, tailscale or wz-auth)", adminAuth)
 	}
 	tailnetPrefixes, err := parsePrefixList("TAILNET_PREFIXES", defaultTailnetPrefixes)
 	if err != nil {

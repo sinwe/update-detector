@@ -104,7 +104,8 @@ func run(ctx context.Context) error {
 		log.Println("offline alerts disabled (fleet switch off — toggle in /admin)")
 	}
 	srv := aggregator.NewServer(ctx, registry, hub, notifyMgr, cfg.AdminApplySharedSecret, selfUpdateClient, outputHub)
-	if cfg.AdminAuth == "tailscale" {
+	switch cfg.AdminAuth {
+	case "tailscale":
 		if _, err := os.Stat(cfg.TailscaledSocket); err != nil {
 			log.Printf("warning: ADMIN_AUTH=tailscale but tailscaled socket %s is not accessible: %v", cfg.TailscaledSocket, err)
 		}
@@ -113,7 +114,10 @@ func run(ctx context.Context) error {
 			cfg.AdminTrustedProxies,
 		)
 		log.Printf("admin auth: tailscale whois via %s (no other provider)", cfg.TailscaledSocket)
-	} else {
+	case "wz-auth":
+		srv.SetAdminWZAuthHeaders(cfg.AdminTrustedProxies)
+		log.Println("admin auth: wz-auth headers from trusted proxies (tailscale only, no clerk)")
+	default:
 		log.Println("admin auth: none (ADMIN_AUTH=none -- the network path is trusted)")
 	}
 	srv.SetNotifyStore(notifyStore)

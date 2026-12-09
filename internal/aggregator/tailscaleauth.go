@@ -189,17 +189,35 @@ func (s *Server) SetAdminTailscaleAuth(who TailscaleWhoIs, trustedProxies []neti
 	s.adminTrustedProxies = trustedProxies
 }
 
-// adminOnly gates an /admin handler behind the configured Tailscale
-// resolver. With no resolver configured it is a pass-through, preserving the
-// historical behavior of trusting the network path.
+// SetAdminWZAuthHeaders is the variant that reuses an already-running wz-auth
+// instance instead of talking to tailscaled directly: identity is read from
+// the X-Auth-* headers nginx forwards after a successful auth_request,
+// honored only from trustedProxies peers. The provider must be "tailscale" --
+// Clerk/JWT identities are rejected outright, by design. Call before serving.
+func (s *Server) SetAdminWZAuthHeaders(trustedProxies []netip.Prefix) {
+	s.adminTrustHeaders = true
+	s.adminTrustedProxies = trustedProxies
+}
+
+// adminOnly gates an /admin handler behind the configured identity source.
+// With nothing configured it is a pass-through, preserving the historical
+// behavior of trusting the network path.
 func (s *Server) adminOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.adminWhoIs == nil {
+		if s.adminWhoIs == nil && !s.adminTrustHeaders {
 			next.ServeHTTP(w, r)
 			return
 		}
 		clientIP := s.adminClientIP(r)
-		id, err := s.adminWhoIs.Resolve(r.Context(), clientIP)
+		var (
+			id  TailscaleIdentity
+			err error
+		)
+		if s.adminTrustHeaders {
+			id, err = s.adminIdentityFromHeaders(r)
+		} else {
+			id, err = s.adminWhoIs.Resolve(r.Context(), clientIP)
+		}
 		if err != nil {
 			log.Printf("aggregator: /admin denied for %s: %v", clientIP, err)
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -208,6 +226,29 @@ func (s *Server) adminOnly(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), adminIdentityContextKey{}, id)))
 	})
+}
+
+// adminIdentityFromHeaders reads the identity nginx forwarded from wz-auth.
+// Headers are trusted only when the peer is one of the configured proxies,
+// and only a Tailscale identity is accepted: there is no Clerk/JWT fallback
+// for this app.
+func (s *Server) adminIdentityFromHeaders(r *http.Request) (TailscaleIdentity, error) {
+	peer := peerIP(r.RemoteAddr)
+	addr, err := netip.ParseAddr(peer)
+	if err != nil || !addrInPrefixes(addr, s.adminTrustedProxies) {
+		return TailscaleIdentity{}, fmt.Errorf("request from %s did not come through a trusted proxy", peer)
+	}
+	provider := strings.TrimSpace(r.Header.Get("X-Auth-Provider"))
+	if provider != "tailscale" {
+		return TailscaleIdentity{}, fmt.Errorf("provider %q rejected (tailscale only)", provider)
+	}
+	email, ok := sanitizeIdentityValue(r.Header.Get("X-Auth-Email"))
+	if !ok {
+		return TailscaleIdentity{}, fmt.Errorf("missing or invalid X-Auth-Email")
+	}
+	subject, _ := sanitizeIdentityValue(r.Header.Get("X-Auth-Subject"))
+	name, _ := sanitizeIdentityValue(r.Header.Get("X-Auth-Name"))
+	return TailscaleIdentity{Subject: subject, Email: email, Name: name, Provider: provider}, nil
 }
 
 // adminClientIP returns the address the gate should resolve. The peer
