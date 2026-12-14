@@ -612,6 +612,33 @@ install_unit() {
   systemctl daemon-reload
   systemctl enable "$1"
   systemctl restart "$1"
+  # restart can return success for a service that then crashes
+  # immediately (Restart=on-failure keeps retrying, so the unit flaps
+  # between activating and failed without ever being usable) -- and
+  # until now nothing checked. Poll ActiveState for up to ~10s: once
+  # it reads "active", require it to still read "active" 2s later
+  # with no additional restart in between (NRestarts), so a
+  # crash-looping service can't slip through on one lucky sample --
+  # its restart period would otherwise line up with the poll interval.
+  # Fail loudly rather than print "installed and started" for a dead
+  # service. (is-active would also accept "activating", which is
+  # exactly the state a crash-looping unit sits in between retries,
+  # so ActiveState is checked directly.) This covers the aggregator
+  # and companion too, which verify_agent's HTTP check doesn't reach.
+  tries=0
+  while [ "$tries" -lt 10 ]; do
+    if [ "$(systemctl show -p ActiveState --value "$1")" = "active" ]; then
+      restarts="$(systemctl show -p NRestarts --value "$1")"
+      sleep 2
+      if [ "$(systemctl show -p ActiveState --value "$1")" = "active" ] && [ "$(systemctl show -p NRestarts --value "$1")" = "$restarts" ]; then
+        return 0
+      fi
+    fi
+    sleep 1
+    tries=$((tries + 1))
+  done
+  echo "install.sh: $1 did not stay up after restart -- check: systemctl status $1; journalctl -u $1" >&2
+  exit 1
 }
 
 # ensure_system_user NAME -> creates an unprivileged system user if it
