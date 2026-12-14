@@ -562,15 +562,28 @@ a flap that recovers before the debounce elapses produces no messages at
  aggregator restart gives every currently-down host a fresh grace period
  instead of an immediate alert.
 
-Each host card on `/admin` carries its own `🔔 Alerts` control — a
-segmented `On / Snooze / Off` switch. `Off` silences just that host's
-offline and recovery messages indefinitely; `Snooze` (1h/8h/24h/3d/7d)
-pauses them until the chosen time, after which alerts resume on their
-own (even across an aggregator restart — the expiry is evaluated
-lazily), shown as `Snoozed until …` plus a `🔕 snoozed` header badge so
-muted hosts stay visible at a glance. Stored per host in the registry
-(`POST /admin/agents/{id}/notify-down`), so it survives aggregator
-restarts. The strip under the page header shows the fleet-wide setup —
+Each host card on `/admin` carries its own `🔔 Alerts` row with one
+control per notification kind. **Offline** is a segmented
+`On / Snooze / Off` switch: `Off` silences just that host's offline
+and recovery messages indefinitely; `Snooze` (1h/8h/24h/3d/7d) pauses
+them until the chosen time, after which alerts resume on their own
+(even across an aggregator restart — the expiry is evaluated lazily),
+shown as `Snoozed until …` plus a `🔕 snoozed` header badge so muted
+hosts stay visible at a glance. **Updates** and **Results** are plain
+checkboxes silencing that host's update-available alerts and its
+apply/self-update outcome messages respectively; the kinds are
+independent, so a host can go quiet about going offline while still
+announcing new updates. Update alerts are silenced on both paths: the
+aggregator's own per-host diff message, and the agent's Telegram
+message (the agent learns the toggle from its report response, like
+CVE detection, and applies it from the next check cycle — one
+startup-cycle message can still slip out after an agent restart
+before the first report lands). Result messages route through the
+host's own bot when it has one, same as every other kind. All three
+are stored per host in the registry
+(`POST /admin/agents/{id}/notify-down`, `.../notify-updates`,
+`.../notify-results`), so they survive aggregator restarts. The strip
+under the page header shows the fleet-wide setup —
 `On · via telegram · after 5m down`, `Off`, or `Not configured` when no
 notification channel is set at all. That same strip is also the
 fleet-wide control: the `On / Off` switch silences every host at once
@@ -580,6 +593,15 @@ with no restart and persist in `alert-settings.json` next to the
 registry (`GET/POST /admin/alert-settings`). `OFFLINE_ALERT_AFTER` now
 only seeds these two on first start.
 
+Silencing never hides a host's comings and goings from the record:
+every observed online/offline transition is written to the audit log
+(`audit.jsonl` beside the registry, last 1000 entries kept) and shown
+at `/admin/audit` (linked as **🧾 Audit log** from the dashboard),
+including silenced, snoozed and sub-grace flaps, each marked with
+whether a message actually went out and, when it didn't, why. The
+aggregator's own log gets a `presence: <host> disconnected/reconnected`
+line for every transition too.
+
 ### Per-host notification bots
 
 Everything above assumes one Telegram bot for the whole fleet. If hosts
@@ -587,10 +609,10 @@ belong to different people, `/admin/notifications` (linked as
 **🔔 Notifications** from the dashboard) gives each approved host its own
 bot token and chat ID, so an owner's alerts land in their chat and nobody
 else has to hand out the aggregator's bot. A host with an active own bot
-sends both its update and offline/recovery alerts there; a host without
-one falls back to the fleet-wide pair, and the aggregator stays silent
-about its *updates* so the agent's own diff-based notification is never
-duplicated. Config is keyed by agent ID (renaming a host keeps it), stored
+sends its update, offline/recovery and apply-result alerts there; a host
+without one falls back to the fleet-wide pair, and the aggregator stays
+silent about its *updates* so the agent's own diff-based notification is
+never duplicated. Config is keyed by agent ID (renaming a host keeps it), stored
 in `notify.json` beside the registry with mode `0600` because a bot token
 has to remain readable to be usable, and masked in the UI. Acquisition
 steps (BotFather for the token, `getUpdates` for the chat ID, negative IDs

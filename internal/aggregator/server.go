@@ -82,6 +82,10 @@ type Server struct {
 	// consults it before falling back to notifyMgr. Nil means every host
 	// uses the fleet-wide bot, exactly as before.
 	notifyStore *NotifyStore
+	// auditLog, when non-nil, is the presence audit trail the
+	// PresenceWatcher records into; /admin/audit renders it. Nil
+	// renders an empty page (tests, or a server that never set one).
+	auditLog *AuditLog
 	// silentActions holds action IDs triggered by the fleet ("update all")
 	// buttons, whose per-host Telegram notifications are suppressed in
 	// favor of a single consolidated notification sent at trigger time.
@@ -126,6 +130,7 @@ func NewServerWithAdminHub(shutdownCtx context.Context, registry *Registry, hub 
 	s.mux.HandleFunc("/admin/self-update-all", s.handleAdminSelfUpdateAll)
 	s.mux.HandleFunc("/admin/alert-settings", s.handleAdminAlertSettings)
 	s.mux.HandleFunc("/admin/notifications", s.handleAdminNotifications)
+	s.mux.HandleFunc("/admin/audit", s.handleAdminAudit)
 	s.mux.HandleFunc("/admin/agents/", s.handleAdminAction)
 	s.mux.HandleFunc("/widgets/summary", s.handleWidgetSummary)
 	s.mux.HandleFunc("/widgets/hosts", s.handleWidgetHosts)
@@ -421,12 +426,15 @@ func (s *Server) handleReport(w http.ResponseWriter, r *http.Request) {
 			s.maybeNotifyUpdate(rec, previous, status)
 		}
 		cveEnabled := false
+		notifyUpdates := true
 		if rec, ok := s.registry.Get(agentID); ok {
 			cveEnabled = rec.CVEEnabled
+			notifyUpdates = rec.NotifyUpdates
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":      "accepted",
-			"cve_enabled": cveEnabled,
+			"status":         "accepted",
+			"cve_enabled":    cveEnabled,
+			"notify_updates": notifyUpdates,
 		})
 	}
 }
@@ -625,14 +633,13 @@ func (s *Server) handleCompanionResult(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if s.notifyMgr != nil {
-		actionType, known := s.hub.PendingType(rec.ID, req.ActionID)
-		// Suppress per-host notifications for actions triggered by the
-		// fleet ("update all") buttons -- those get a single consolidated
-		// notification at trigger time instead of one per host.
-		if !s.isSilentAction(req.ActionID) {
-			s.notifyMgr.Send(r.Context(), resultEvent(rec, actionType, known, req.Success, req.Message))
-		}
+	actionType, known := s.hub.PendingType(rec.ID, req.ActionID)
+	// Suppress per-host notifications for actions triggered by the
+	// fleet ("update all") buttons -- those get a single consolidated
+	// notification at trigger time instead of one per host. NotifyHost
+	// applies the host's NotifyResults toggle and own-bot preference.
+	if !s.isSilentAction(req.ActionID) {
+		s.NotifyHost(r.Context(), rec, resultEvent(rec, actionType, known, req.Success, req.Message))
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
@@ -652,6 +659,7 @@ func (s *Server) handleCompanionResult(w http.ResponseWriter, r *http.Request) {
 func resultEvent(rec AgentRecord, actionType ActionType, known, success bool, detail string) notifier.Event {
 	ev := notifier.Event{
 		Hostname: rec.Hostname,
+		Kind:     notifier.KindResult,
 		Title:    resultTitle(actionType, known, success),
 		Brief:    true,
 	}
@@ -1023,6 +1031,14 @@ func (s *Server) handleAdminAction(w http.ResponseWriter, r *http.Request) {
 		s.handleAdminNotifyDown(w, r, id)
 		return
 	}
+	if action == "notify-updates" {
+		s.handleAdminNotifyPref(w, r, id, "notify_updates", s.registry.SetNotifyUpdates)
+		return
+	}
+	if action == "notify-results" {
+		s.handleAdminNotifyPref(w, r, id, "notify_results", s.registry.SetNotifyResults)
+		return
+	}
 	if action == "self-update" {
 		s.handleAdminSelfUpdate(w, r, id)
 		return
@@ -1282,6 +1298,32 @@ func (s *Server) handleAdminNotifyDown(w http.ResponseWriter, r *http.Request, i
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// handleAdminNotifyPref toggles one host's per-kind notification
+// preference (update alerts or apply results; offline/recovery has
+// handleAdminNotifyDown above, with its snooze). Same trust model as
+// the rest of /admin: no shared secret, since it can't change anything
+// on a host. field names the JSON response key, matching the registry
+// field; set is the matching Registry setter.
+func (s *Server) handleAdminNotifyPref(w http.ResponseWriter, r *http.Request, id, field string, set func(string, bool) error) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+	if err := set(id, req.Enabled); err != nil {
+		if err == ErrNotFound {
+			http.Error(w, "agent not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	s.adminHub.Notify()
+	writeJSON(w, http.StatusOK, map[string]bool{field: req.Enabled})
+}
+
 type selfUpdateRequest struct {
 	Component     string `json:"component"`
 	TargetVersion string `json:"target_version"`
@@ -1491,6 +1533,7 @@ func (s *Server) handleAdminSelfUpdateAll(w http.ResponseWriter, r *http.Request
 
 	if s.notifyMgr != nil && len(triggeredList) > 0 {
 		ev := notifier.Event{
+			Kind:    notifier.KindFleet,
 			Title:   fmt.Sprintf("fleet self-update: %d %s(s) triggered to %s", len(triggeredList), req.Component, req.TargetVersion),
 			Brief:   true,
 			Changes: []string{fmt.Sprintf("%d host(s) updating", len(triggeredList))},

@@ -130,22 +130,32 @@ func (c *Client) Enroll(ctx context.Context, hostname string) (status string, er
 	return out.Status, nil
 }
 
+// ReportResult is the desired state the aggregator hands back with a
+// report response: per-host toggles the agent applies without a
+// restart, taking effect from the next check cycle.
+type ReportResult struct {
+	// CVEEnabled is the host's CVE-detection toggle.
+	CVEEnabled bool
+	// NotifyUpdates is the host's update-alert toggle. True when the
+	// aggregator predates the field (absent means the old always-on
+	// behaviour, never silence).
+	NotifyUpdates bool
+}
+
 // Report pushes the current Status to the aggregator. Callers should log
 // (not fail on) errors here — local detection, Gatus, and Telegram must
-// keep working regardless of the aggregator's reachability.
-// Report pushes the current Status to the aggregator. It returns the
-// aggregator's desired CVE_ENABLED state for this host (so the admin UI
-// toggle can drive the agent's CVE scan without a restart), or false on
-// any error.
-func (c *Client) Report(ctx context.Context, status checker.Status) (bool, error) {
+// keep working regardless of the aggregator's reachability. On error
+// the returned ReportResult is the zero value and must not be applied:
+// the agent keeps whatever desired state it last learned.
+func (c *Client) Report(ctx context.Context, status checker.Status) (ReportResult, error) {
 	body, err := json.Marshal(status)
 	if err != nil {
-		return false, fmt.Errorf("aggregatorclient: encoding report: %w", err)
+		return ReportResult{}, fmt.Errorf("aggregatorclient: encoding report: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/report", bytes.NewReader(body))
 	if err != nil {
-		return false, fmt.Errorf("aggregatorclient: building report request: %w", err)
+		return ReportResult{}, fmt.Errorf("aggregatorclient: building report request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Agent-ID", c.identity.AgentID)
@@ -153,17 +163,24 @@ func (c *Client) Report(ctx context.Context, status checker.Status) (bool, error
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("aggregatorclient: report request failed: %w", err)
+		return ReportResult{}, fmt.Errorf("aggregatorclient: report request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("aggregatorclient: report: unexpected status %s", resp.Status)
+		return ReportResult{}, fmt.Errorf("aggregatorclient: report: unexpected status %s", resp.Status)
 	}
 	var out struct {
 		CVEEnabled bool `json:"cve_enabled"`
+		// Pointer so an aggregator that predates the field (absent)
+		// reads as the old always-on behaviour, not silence.
+		NotifyUpdates *bool `json:"notify_updates"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return out.CVEEnabled, nil
+	result := ReportResult{CVEEnabled: out.CVEEnabled, NotifyUpdates: true}
+	if out.NotifyUpdates != nil {
+		result.NotifyUpdates = *out.NotifyUpdates
+	}
+	return result, nil
 }
 
 type actionResultRequest struct {

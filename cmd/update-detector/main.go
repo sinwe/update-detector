@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -86,6 +87,14 @@ func run(ctx context.Context) error {
 		log.Println("telegram notifications disabled (TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID not set)")
 	}
 	notifyMgr := notifier.NewManager(notifiers...)
+
+	// notifyUpdates is the aggregator's per-host update-alert toggle,
+	// learned from each report response (same desired-state channel as
+	// CVE). Defaults on -- including until the first report lands after
+	// a restart, so a silenced host can still send one startup-cycle
+	// message before the preference is re-learned.
+	var notifyUpdates atomic.Bool
+	notifyUpdates.Store(true)
 
 	var aggClient *aggregatorclient.Client
 	var companionSrv *companiontoken.Server
@@ -174,7 +183,7 @@ func run(ctx context.Context) error {
 		status.AgentVersion = version.Version
 
 		changes := state.Diff(previous, status)
-		if len(changes) > 0 || (first && cfg.NotifyOnStartup) {
+		if notifyUpdates.Load() && (len(changes) > 0 || (first && cfg.NotifyOnStartup)) {
 			notifyChanges := changes
 			if first && cfg.NotifyOnStartup {
 				notifyChanges = append([]string{"agent started"}, changes...)
@@ -191,6 +200,7 @@ func run(ctx context.Context) error {
 			}
 			notifyMgr.Send(ctx, notifier.Event{
 				Hostname:     cfg.Hostname,
+				Kind:         notifier.KindUpdate,
 				Status:       status,
 				Previous:     previous,
 				Changes:      notifyChanges,
@@ -207,7 +217,8 @@ func run(ctx context.Context) error {
 			if desired, err := aggClient.Report(reportCtx, status); err != nil {
 				log.Printf("aggregator: report failed: %v", err)
 			} else {
-				checker.SetCVEEnabled(desired)
+				checker.SetCVEEnabled(desired.CVEEnabled)
+				notifyUpdates.Store(desired.NotifyUpdates)
 			}
 			cancel()
 		}

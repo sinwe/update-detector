@@ -73,6 +73,11 @@ type PresenceWatcher struct {
 	// notifyMgr. Nil keeps the legacy behavior for tests.
 	hostNotify HostNotifier
 
+	// audit, when set (see SetAuditLog), records every observed
+	// online/offline transition -- including silenced, snoozed and
+	// sub-grace ones that send nothing. Nil disables recording.
+	audit *AuditLog
+
 	mu     sync.Mutex
 	states map[string]*presenceState
 
@@ -156,6 +161,18 @@ func (w *PresenceWatcher) checkOnce(ctx context.Context) {
 		}
 
 		if w.hub.Connected(rec.ID) {
+			if !st.online {
+				// Reconnect closing a disconnected stretch: audit it
+				// whether or not a recovery message fires, with the
+				// reason when it doesn't.
+				notified := st.alerted && alertsOn && rec.NotifyDownEffective(now)
+				reason := ""
+				if !notified {
+					reason = presenceSilenceReason(rec, alertsOn, now, st.alerted)
+				}
+				log.Printf("presence: %s reconnected (was unreachable since %s)", rec.Hostname, st.offlineSince.Format(time.RFC3339))
+				w.recordAudit(rec, now, AuditOnline, notified, reason)
+			}
 			if st.alerted && alertsOn && rec.NotifyDownEffective(now) {
 				w.send(ctx, rec, "is back online",
 					fmt.Sprintf("reachable again (was unreachable since %s)", st.offlineSince.Format(time.RFC3339)))
@@ -169,6 +186,9 @@ func (w *PresenceWatcher) checkOnce(ctx context.Context) {
 		if st.online {
 			st.online = false
 			st.offlineSince = now
+			log.Printf("presence: %s disconnected (last seen %s)", rec.Hostname, rec.LastSeen.Format(time.RFC3339))
+			w.recordAudit(rec, now, AuditOffline, false,
+				fmt.Sprintf("last seen %s", rec.LastSeen.Format(time.RFC3339)))
 		}
 		// A muted host still advances offlineSince above (so unmuting a
 		// still-down host alerts on the next round instead of restarting
@@ -179,6 +199,7 @@ func (w *PresenceWatcher) checkOnce(ctx context.Context) {
 			w.send(ctx, rec, "went offline",
 				fmt.Sprintf("no agent or companion connected (last seen %s) — powered off?", rec.LastSeen.Format(time.RFC3339)))
 			st.alerted = true
+			w.recordAudit(rec, now, AuditOfflineAlert, true, "")
 		}
 	}
 
@@ -206,6 +227,7 @@ func (w *PresenceWatcher) send(ctx context.Context, rec AgentRecord, title, chan
 	log.Printf("presence: %s %s", rec.Hostname, title)
 	ev := notifier.Event{
 		Hostname: rec.Hostname,
+		Kind:     notifier.KindPresence,
 		Title:    title,
 		Status:   status,
 		Changes:  []string{change},
@@ -229,4 +251,46 @@ func (w *PresenceWatcher) send(ctx context.Context, rec AgentRecord, title, chan
 // reads.
 func (w *PresenceWatcher) SetHostNotifier(h HostNotifier) {
 	w.hostNotify = h
+}
+
+// SetAuditLog attaches the presence audit trail. Must be called before
+// Run to avoid racing the watcher's own reads.
+func (w *PresenceWatcher) SetAuditLog(l *AuditLog) {
+	w.audit = l
+}
+
+// recordAudit appends one transition to the audit log, if one is
+// attached. Called with w.mu held; AuditLog has its own mutex and
+// never calls back, so the lock order is safe.
+func (w *PresenceWatcher) recordAudit(rec AgentRecord, now time.Time, event string, notified bool, reason string) {
+	if w.audit == nil {
+		return
+	}
+	w.audit.Record(AuditEvent{
+		Time:     now,
+		AgentID:  rec.ID,
+		Hostname: rec.Hostname,
+		Event:    event,
+		Notified: notified,
+		Reason:   reason,
+	})
+}
+
+// presenceSilenceReason explains, for the audit log, why a closing
+// stretch produced no (further) notification. alerted distinguishes
+// "the offline alert fired but the recovery was suppressed" from "no
+// alert ever fired".
+func presenceSilenceReason(rec AgentRecord, alertsOn bool, now time.Time, alerted bool) string {
+	switch {
+	case !alertsOn:
+		return "fleet alert switch off"
+	case !rec.NotifyDown:
+		return "offline alerts off for this host"
+	case rec.MutedUntil != nil && now.Before(*rec.MutedUntil):
+		return fmt.Sprintf("snoozed until %s", rec.MutedUntil.Format(time.RFC3339))
+	case !alerted:
+		return "recovered within grace period"
+	default:
+		return ""
+	}
 }

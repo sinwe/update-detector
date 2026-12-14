@@ -147,3 +147,42 @@ func TestCompanionHubPendingType(t *testing.T) {
 		t.Fatal("PendingType must be cleared once the result lands")
 	}
 }
+
+func TestHandleCompanionResultSilentWhenNotifyResultsOff(t *testing.T) {
+	cap := &captureNotifier{}
+	reg := NewRegistry(filepath.Join(t.TempDir(), "registry.json"))
+	hub := NewCompanionHub()
+	s := NewServer(context.Background(), reg, hub, notifier.NewManager(cap), "", nil, NewOutputHub())
+
+	if _, _, err := reg.Enroll("a1", "web01", "tok"); err != nil {
+		t.Fatalf("Enroll: %v", err)
+	}
+	if err := reg.SetStatus("a1", StatusApproved); err != nil {
+		t.Fatalf("SetStatus: %v", err)
+	}
+	if err := reg.SetNotifyResults("a1", false); err != nil {
+		t.Fatalf("SetNotifyResults: %v", err)
+	}
+
+	res := hub.Connect("a1", KindCompanion, "")
+	defer hub.Disconnect("a1", res.Ch)
+	actionID, _, err := s.PushApply("a1", ActionUpgrade, nil)
+	if err != nil {
+		t.Fatalf("PushApply: %v", err)
+	}
+	select {
+	case <-res.Ch:
+	case <-time.After(time.Second):
+		t.Fatal("action never arrived on the companion stream")
+	}
+
+	rec := doJSON(t, s, http.MethodPost, "/companion/result",
+		companionResultRequest{ActionID: actionID, Success: true, Message: "upgrade succeeded"},
+		map[string]string{"X-Agent-ID": "a1", "Authorization": "Bearer tok"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("got status %d, body %s", rec.Code, rec.Body.String())
+	}
+	if len(cap.events) != 0 {
+		t.Fatalf("expected no result notification with NotifyResults off, got %#v", cap.events)
+	}
+}

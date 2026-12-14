@@ -99,6 +99,10 @@ type agentView struct {
 	// MutedUntil is a temporary mute's expiry as RFC3339, or "" when
 	// none is active — renders the "Snoozed until …" status.
 	MutedUntil string
+	// NotifyUpdates/NotifyResults are the host's per-kind notification
+	// toggles beside the offline segmented control.
+	NotifyUpdates bool
+	NotifyResults bool
 }
 
 type resultView struct {
@@ -191,6 +195,8 @@ func toAgentView(rec AgentRecord, hub *CompanionHub, latestVersion, channel stri
 		CVEEnabled:               rec.CVEEnabled,
 		RemoteAddr:               rec.LastRemoteAddr,
 		NotifyMode:               rec.NotifyMode(now),
+		NotifyUpdates:            rec.NotifyUpdates,
+		NotifyResults:            rec.NotifyResults,
 		AnyStreamConnected:       connected,
 		CompanionConnected:       connected && kind == KindCompanion,
 		CompanionVersion:         companionVersion,
@@ -392,6 +398,8 @@ const adminTemplateSrc = `<!DOCTYPE html>
     }
     .notify-row label:hover { background: var(--surface-hover); }
     .notify-row input[type=radio] { accent-color: var(--blue); margin: 0; }
+    .notify-row input[type=checkbox] { accent-color: var(--blue); margin: 0; }
+    .notify-kind { font-size: .75rem; color: var(--text-muted); }
     .notify-row select {
       font-size: .75rem; padding: .2rem .35rem; border-radius: var(--radius-sm);
       border: 1px solid var(--border-strong); background: var(--surface); color: var(--text);
@@ -619,6 +627,7 @@ const adminTemplateSrc = `<!DOCTYPE html>
 
     <div class="links-row">
       <a href="/admin/notifications">🔔 Notifications</a>
+      <a href="/admin/audit">🧾 Audit log</a>
       <a href="/widgets/packages">All packages</a>
       <a href="/widgets/packages?security=true">Security only</a>
       <a href="/widgets/summary">Summary</a>
@@ -742,6 +751,7 @@ const adminTemplateSrc = `<!DOCTYPE html>
 
         <div class="notify-row{{if not $.AlertsLive}} notify-paused{{end}}">
           <span class="notify-title">🔔 Alerts</span>
+          <span class="notify-kind">Offline</span>
           <label><input type="radio" name="notify-{{.ID}}" value="on" {{if eq .NotifyMode "on"}}checked{{end}} onchange="postNotifyMode('{{.ID}}')"> On</label>
           <label><input type="radio" name="notify-{{.ID}}" value="snooze" {{if eq .NotifyMode "snooze"}}checked{{end}} onchange="postNotifyMode('{{.ID}}')"> Snooze</label>
           <select id="mutedur-{{.ID}}" {{if ne .NotifyMode "snooze"}}hidden{{end}} onchange="postNotifyMode('{{.ID}}')" title="Snooze offline alerts for a while; they resume on their own">
@@ -753,6 +763,8 @@ const adminTemplateSrc = `<!DOCTYPE html>
           </select>
           <label><input type="radio" name="notify-{{.ID}}" value="off" {{if eq .NotifyMode "off"}}checked{{end}} onchange="postNotifyMode('{{.ID}}')"> Off</label>
           <span class="notify-status">{{if eq .NotifyMode "snooze"}}Snoozed until {{.MutedUntil}}{{else if eq .NotifyMode "off"}}Off{{else}}On{{end}}</span>
+          <label title="Update-available alerts for this host"><input type="checkbox" {{if .NotifyUpdates}}checked{{end}} onchange="postNotifyPref('{{.ID}}', 'notify-updates', this.checked)"> Updates</label>
+          <label title="Apply/self-update outcome messages for this host"><input type="checkbox" {{if .NotifyResults}}checked{{end}} onchange="postNotifyPref('{{.ID}}', 'notify-results', this.checked)"> Results</label>
         </div>
 
         <div class="host-actions">
@@ -1095,6 +1107,24 @@ const adminTemplateSrc = `<!DOCTYPE html>
           return;
         }
         location.reload();
+      } catch (e) {
+        alert('notify change failed: ' + e);
+        location.reload();
+      }
+    }
+    // Per-kind toggles (Updates / Results) beside the offline control:
+    // same immediate-apply shape as postNotifyDown, one endpoint each.
+    async function postNotifyPref(id, action, enabled) {
+      try {
+        const resp = await fetch('/admin/agents/' + id + '/' + action, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({enabled: enabled}),
+        });
+        if (!resp.ok) {
+          alert('notify change failed (' + resp.status + '): ' + await resp.text());
+          location.reload();
+        }
       } catch (e) {
         alert('notify change failed: ' + e);
         location.reload();

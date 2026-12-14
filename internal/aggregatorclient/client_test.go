@@ -138,3 +138,32 @@ func TestClientReportActionResultSuccessAndFailure(t *testing.T) {
 		t.Fatal("expected error on non-200 response")
 	}
 }
+
+// TestClientReportDesiredState: notify_updates absent (old aggregator)
+// reads as true; an explicit false is honoured.
+func TestClientReportDesiredState(t *testing.T) {
+	body := `{"status":"accepted","cve_enabled":true}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	defer srv.Close()
+	client := New(srv.URL, Identity{AgentID: "agent-1", Token: "tok"})
+
+	got, err := client.Report(context.Background(), checker.Status{Hostname: "web01"})
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if !got.CVEEnabled || !got.NotifyUpdates {
+		t.Fatalf("absent notify_updates must read as true, got %#v", got)
+	}
+
+	body = `{"status":"accepted","cve_enabled":false,"notify_updates":false}`
+	got, err = client.Report(context.Background(), checker.Status{Hostname: "web01"})
+	if err != nil {
+		t.Fatalf("Report: %v", err)
+	}
+	if got.CVEEnabled || got.NotifyUpdates {
+		t.Fatalf("explicit false values must be honoured, got %#v", got)
+	}
+}

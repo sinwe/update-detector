@@ -11,9 +11,35 @@ import (
 	"update-detector/internal/checker"
 )
 
+// Kind classifies an Event for per-host notification preferences (see
+// the aggregator's AgentRecord.NotifyKindEnabled) and the audit log.
+// Rendering ignores it -- Title/Brief/Changes still decide what a
+// message looks like.
+type Kind string
+
+const (
+	// KindUpdate is an update-available / status-change alert, from
+	// either the agent itself or the aggregator's per-host diff.
+	KindUpdate Kind = "update"
+	// KindPresence is an offline/recovery alert from the aggregator's
+	// PresenceWatcher.
+	KindPresence Kind = "presence"
+	// KindResult is an apply/self-update/recheck outcome for one host.
+	KindResult Kind = "result"
+	// KindFleet is a fleet-wide summary (e.g. "update all" triggered);
+	// not tied to one host, so per-host preferences never gate it.
+	KindFleet Kind = "fleet"
+	// KindTest is the /admin/notifications test message; always sent.
+	KindTest Kind = "test"
+)
+
 // Event describes a meaningful change worth notifying about.
 type Event struct {
 	Hostname string
+	// Kind classifies the event for per-host notification preferences.
+	// Empty (callers that predate kinds) is treated as KindUpdate,
+	// which is what every such caller sends.
+	Kind Kind
 	// Title overrides the default "update status changed" headline --
 	// used by non-update events (e.g. presence alerts). Empty keeps
 	// the default.

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"update-detector/internal/checker"
+	"update-detector/internal/notifier"
 )
 
 type Status string
@@ -44,8 +45,20 @@ type AgentRecord struct {
 	// alerts for this host. True by default (set on Enroll, migrated on
 	// Load for records written before this field existed) — toggling it
 	// off in /admin only silences that host's down/up messages, never
-	// apply-result notifications.
+	// update or apply-result notifications (those have their own
+	// toggles below).
 	NotifyDown bool `json:"notify_down"`
+	// NotifyUpdates is whether update-available/status-change alerts
+	// fire for this host: the aggregator's per-host diff message (own
+	// bot hosts) and the agent's own Telegram message (everyone else —
+	// the agent reads the desired state from the report response, same
+	// channel as CVEEnabled). True by default (set on Enroll, migrated
+	// on Load like NotifyDown).
+	NotifyUpdates bool `json:"notify_updates"`
+	// NotifyResults is whether apply/self-update/recheck outcome
+	// messages fire for this host. True by default (set on Enroll,
+	// migrated on Load like NotifyDown).
+	NotifyResults bool `json:"notify_results"`
 	// CVEEnabled is whether CVE/vulnerability detection is turned on for
 	// this host. False by default (opt-in). The agent reads the desired
 	// state from the report response and enables/disables its CVE scan
@@ -89,6 +102,24 @@ func (r AgentRecord) NotifyDownEffective(now time.Time) bool {
 	return true
 }
 
+// NotifyKindEnabled reports whether a notification of the given kind
+// currently fires for this record, per the host's /admin toggles.
+// Presence defers to NotifyDownEffective (master switch + snooze);
+// fleet summaries and test messages are never per-host gated. An empty
+// kind is an update alert from a caller that predates kinds.
+func (r AgentRecord) NotifyKindEnabled(kind notifier.Kind, now time.Time) bool {
+	switch kind {
+	case notifier.KindPresence:
+		return r.NotifyDownEffective(now)
+	case notifier.KindResult:
+		return r.NotifyResults
+	case notifier.KindFleet, notifier.KindTest:
+		return true
+	default: // KindUpdate and ""
+		return r.NotifyUpdates
+	}
+}
+
 var ErrNotFound = errors.New("agent not found")
 
 // Registry holds every known agent in memory, guarded by a mutex, and
@@ -118,10 +149,11 @@ func (r *Registry) Load() error {
 	if err := json.Unmarshal(data, &agents); err != nil {
 		return fmt.Errorf("registry: parsing %s: %w", r.path, err)
 	}
-	// Records written before NotifyDown existed have no "notify_down"
-	// key (unmarshals to false) but must keep the old behavior — alert.
-	// Detect this with a second pass over the raw JSON rather than a
-	// pointer field, so the in-memory type stays a plain bool.
+	// Records written before NotifyDown/NotifyUpdates/NotifyResults
+	// existed have no such keys (unmarshal to false) but must keep the
+	// old behavior — alert. Detect this with a second pass over the
+	// raw JSON rather than pointer fields, so the in-memory type stays
+	// plain bools.
 	var raw map[string]map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("registry: parsing %s: %w", r.path, err)
@@ -129,6 +161,12 @@ func (r *Registry) Load() error {
 	for id, rec := range agents {
 		if _, ok := raw[id]["notify_down"]; !ok {
 			rec.NotifyDown = true
+		}
+		if _, ok := raw[id]["notify_updates"]; !ok {
+			rec.NotifyUpdates = true
+		}
+		if _, ok := raw[id]["notify_results"]; !ok {
+			rec.NotifyResults = true
 		}
 	}
 	r.mu.Lock()
@@ -177,12 +215,14 @@ func (r *Registry) Enroll(id, hostname, token string) (EnrollOutcome, Status, er
 	existing, ok := r.agents[id]
 	if !ok {
 		rec := &AgentRecord{
-			ID:         id,
-			Hostname:   hostname,
-			TokenHash:  hash,
-			Status:     StatusPending,
-			FirstSeen:  time.Now(),
-			NotifyDown: true,
+			ID:            id,
+			Hostname:      hostname,
+			TokenHash:     hash,
+			Status:        StatusPending,
+			FirstSeen:     time.Now(),
+			NotifyDown:    true,
+			NotifyUpdates: true,
+			NotifyResults: true,
 		}
 		r.agents[id] = rec
 		if err := r.saveLocked(); err != nil {
@@ -330,6 +370,35 @@ func (r *Registry) SetCVEEnabled(id string, enabled bool) error {
 		return ErrNotFound
 	}
 	rec.CVEEnabled = enabled
+	return r.saveLocked()
+}
+
+// SetNotifyUpdates toggles update-available/status-change alerts for
+// this host (see AgentRecord.NotifyUpdates). Persists like every other
+// mutation; the agent picks the desired state up from its next report
+// response.
+func (r *Registry) SetNotifyUpdates(id string, enabled bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec, ok := r.agents[id]
+	if !ok {
+		return ErrNotFound
+	}
+	rec.NotifyUpdates = enabled
+	return r.saveLocked()
+}
+
+// SetNotifyResults toggles apply/self-update/recheck outcome messages
+// for this host (see AgentRecord.NotifyResults). Persists like every
+// other mutation.
+func (r *Registry) SetNotifyResults(id string, enabled bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	rec, ok := r.agents[id]
+	if !ok {
+		return ErrNotFound
+	}
+	rec.NotifyResults = enabled
 	return r.saveLocked()
 }
 

@@ -39,10 +39,20 @@ func (s *Server) SetNotifyStore(store *NotifyStore) {
 // NotifyHost delivers ev for rec, preferring that host's own bot when it
 // has one configured and enabled, and falling back to the fleet-wide
 // manager otherwise. This is the single place the two delivery paths
-// meet: presence alerts and update alerts both go through it, so a host
-// never gets the same message twice (its own bot *or* the fleet chat,
-// never both).
+// meet: presence alerts, update alerts and apply results all go through
+// it, so a host never gets the same message twice (its own bot *or* the
+// fleet chat, never both).
+//
+// The host's per-kind toggles gate update and result events here.
+// Presence is deliberately not re-gated: the PresenceWatcher owns that
+// decision (its alerted flag must reflect what actually fired, or
+// recovery messages would mismatch), and it only calls NotifyHost for
+// alerts it has already decided to send.
 func (s *Server) NotifyHost(ctx context.Context, rec AgentRecord, ev notifier.Event) {
+	if ev.Kind != notifier.KindPresence && !rec.NotifyKindEnabled(ev.Kind, time.Now()) {
+		log.Printf("notify: %s %s notification silenced by per-host preference", rec.Hostname, ev.Kind)
+		return
+	}
 	if ev.Hostname == "" {
 		ev.Hostname = rec.Hostname
 	}
@@ -63,8 +73,13 @@ func (s *Server) NotifyHost(ctx context.Context, rec AgentRecord, ev notifier.Ev
 // its own bot configured. Hosts without one are deliberately left alone:
 // their own agent already notifies on the same diff (see
 // cmd/update-detector/main.go), and sending from both sides would double
-// every message.
+// every message. Either way the host's NotifyUpdates toggle silences
+// it — here for own-bot hosts, via the report response's desired state
+// for the agent's own message.
 func (s *Server) maybeNotifyUpdate(rec AgentRecord, previous *checker.Status, current checker.Status) {
+	if !rec.NotifyUpdates {
+		return
+	}
 	if s.notifyStore == nil {
 		return
 	}
@@ -83,6 +98,7 @@ func (s *Server) maybeNotifyUpdate(rec AgentRecord, previous *checker.Status, cu
 		defer cancel()
 		s.NotifyHost(ctx, rec, notifier.Event{
 			Hostname: rec.Hostname,
+			Kind:     notifier.KindUpdate,
 			Status:   current,
 			Previous: previous,
 			Changes:  changes,
@@ -237,6 +253,7 @@ func (s *Server) handleNotificationsPost(w http.ResponseWriter, r *http.Request)
 		defer cancel()
 		ev := notifier.Event{
 			Hostname: rec.Hostname,
+			Kind:     notifier.KindTest,
 			Title:    "test notification",
 			Changes:  []string{"this is a test from the aggregator's Notification page"},
 			Brief:    true,

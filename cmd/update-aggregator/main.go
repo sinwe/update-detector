@@ -96,6 +96,14 @@ func run(ctx context.Context) error {
 		return err
 	}
 
+	// Presence audit trail: every observed online/offline transition,
+	// including silenced ones, for /admin/audit.
+	auditLog := aggregator.NewAuditLog(
+		filepath.Join(filepath.Dir(cfg.RegistryFile), "audit.jsonl"))
+	if err := auditLog.Load(); err != nil {
+		return err
+	}
+
 	hub := aggregator.NewCompanionHub()
 	outputHub := aggregator.NewOutputHub()
 	if alertStore.Get().Enabled {
@@ -121,6 +129,7 @@ func run(ctx context.Context) error {
 		log.Println("admin auth: none (ADMIN_AUTH=none -- the network path is trusted)")
 	}
 	srv.SetNotifyStore(notifyStore)
+	srv.SetAuditLog(auditLog)
 	if n := len(notifyStore.Snapshot()); n > 0 {
 		log.Printf("per-host telegram: %d host(s) configured (see /admin/notifications)", n)
 	}
@@ -129,6 +138,7 @@ func run(ctx context.Context) error {
 	// own bot gets its own message; set before Run to avoid racing it.
 	watcher := aggregator.NewPresenceWatcher(registry, hub, notifyMgr, cfg.OfflineAlertAfter, alertStore)
 	watcher.SetHostNotifier(srv)
+	watcher.SetAuditLog(auditLog)
 	go watcher.Run(ctx)
 
 	// The agents attach the button to their own update alerts, but only

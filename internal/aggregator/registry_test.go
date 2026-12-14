@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"update-detector/internal/checker"
+	"update-detector/internal/notifier"
 )
 
 func newTestRegistry(t *testing.T) *Registry {
@@ -435,5 +436,61 @@ func TestRegistryPersistsAcrossLoad(t *testing.T) {
 	rec, ok := r2.Get("agent-1")
 	if !ok || rec.Status != StatusApproved || rec.Hostname != "web01" {
 		t.Fatalf("got %#v, want approved web01 record", rec)
+	}
+}
+
+func TestLoadMigratesMissingNotifyPrefsToTrue(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "registry.json")
+	// Legacy record: no notify_updates/notify_results keys. agent-2 has
+	// explicit opt-outs that must survive untouched.
+	data := `{"agent-1":{"id":"agent-1","hostname":"web01","token_hash":"x","status":"approved","first_seen":"2026-01-01T00:00:00Z","notify_down":true},` +
+		`"agent-2":{"id":"agent-2","hostname":"web02","token_hash":"y","status":"approved","first_seen":"2026-01-01T00:00:00Z","notify_down":true,"notify_updates":false,"notify_results":false}}`
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	r := NewRegistry(path)
+	if err := r.Load(); err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if rec, _ := r.Get("agent-1"); !rec.NotifyUpdates || !rec.NotifyResults {
+		t.Fatalf("legacy record must migrate prefs to true, got %#v", rec)
+	}
+	if rec, _ := r.Get("agent-2"); rec.NotifyUpdates || rec.NotifyResults {
+		t.Fatalf("explicit opt-outs must survive Load, got %#v", rec)
+	}
+}
+
+func TestNotifyKindEnabled(t *testing.T) {
+	now := time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)
+	muted := now.Add(time.Hour)
+	base := AgentRecord{NotifyDown: true, NotifyUpdates: true, NotifyResults: true}
+	for _, kind := range []notifier.Kind{
+		notifier.KindUpdate, "", notifier.KindPresence,
+		notifier.KindResult, notifier.KindFleet, notifier.KindTest,
+	} {
+		if !base.NotifyKindEnabled(kind, now) {
+			t.Fatalf("all-on record must enable kind %q", kind)
+		}
+	}
+
+	off := AgentRecord{NotifyDown: false, NotifyUpdates: false, NotifyResults: false}
+	for _, kind := range []notifier.Kind{notifier.KindUpdate, "", notifier.KindPresence, notifier.KindResult} {
+		if off.NotifyKindEnabled(kind, now) {
+			t.Fatalf("all-off record must disable kind %q", kind)
+		}
+	}
+	for _, kind := range []notifier.Kind{notifier.KindFleet, notifier.KindTest} {
+		if !off.NotifyKindEnabled(kind, now) {
+			t.Fatalf("kind %q is never per-host gated", kind)
+		}
+	}
+
+	snoozed := base
+	snoozed.MutedUntil = &muted
+	if snoozed.NotifyKindEnabled(notifier.KindPresence, now) {
+		t.Fatal("snoozed host must not get presence alerts")
+	}
+	if !snoozed.NotifyKindEnabled(notifier.KindUpdate, now) {
+		t.Fatal("snooze must not silence update alerts")
 	}
 }

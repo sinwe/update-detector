@@ -78,7 +78,23 @@ paths:
               $ref: "update-detector.yaml#/components/schemas/Status"
       responses:
         "200":
-          description: Report accepted
+          description: >-
+            Report accepted. The body carries the host's desired state
+            from the admin page: whether CVE detection is on, and
+            whether update-available alerts may fire (the agent applies
+            both from its next check cycle, no restart needed).
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [accepted]
+                  cve_enabled:
+                    type: boolean
+                  notify_updates:
+                    type: boolean
         "401":
           description: Unknown agent or invalid token
         "403":

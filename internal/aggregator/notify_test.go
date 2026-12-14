@@ -367,3 +367,142 @@ func doForm(t *testing.T, s *Server, values url.Values) *httptest.ResponseRecord
 	s.Handler().ServeHTTP(rec, req)
 	return rec
 }
+
+// TestNotifyHostGatesByKind: the per-kind toggles silence update and
+// result events at the NotifyHost choke point, while presence (owned
+// by the PresenceWatcher), fleet summaries and test messages always
+// pass.
+func TestNotifyHostGatesByKind(t *testing.T) {
+	s, reg := newTestServer(t)
+	approvedAgent(t, s, reg, "a1", "web01", "tok")
+	if err := reg.SetNotifyUpdates("a1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetNotifyResults("a1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetNotifyDown("a1", false); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := reg.Get("a1")
+
+	fake := newFakeNotifier()
+	s.notifyMgr = notifier.NewManager(fake)
+	ctx := context.Background()
+	for _, kind := range []notifier.Kind{notifier.KindUpdate, "", notifier.KindResult} {
+		s.NotifyHost(ctx, rec, notifier.Event{Kind: kind, Title: "x"})
+	}
+	if evs := fake.snapshot(); len(evs) != 0 {
+		t.Fatalf("silenced kinds must not deliver, got %#v", evs)
+	}
+	for _, kind := range []notifier.Kind{notifier.KindPresence, notifier.KindFleet, notifier.KindTest} {
+		s.NotifyHost(ctx, rec, notifier.Event{Kind: kind, Title: "x"})
+	}
+	if evs := fake.snapshot(); len(evs) != 3 {
+		t.Fatalf("presence/fleet/test must always deliver, got %#v", evs)
+	}
+
+	// Toggling back on re-enables delivery.
+	if err := reg.SetNotifyUpdates("a1", true); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ = reg.Get("a1")
+	s.NotifyHost(ctx, rec, notifier.Event{Kind: notifier.KindUpdate, Title: "x"})
+	if evs := fake.snapshot(); len(evs) != 4 {
+		t.Fatalf("re-enabled update alerts must deliver, got %#v", evs)
+	}
+}
+
+func TestMaybeNotifyUpdateSilentWhenNotifyUpdatesOff(t *testing.T) {
+	s, reg := newTestServer(t)
+	approvedAgent(t, s, reg, "a1", "raspberrypi", "tok")
+
+	store := NewNotifyStore(filepath.Join(t.TempDir(), "notify.json"))
+	if err := store.Load(); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("a1", HostNotifyConfig{BotToken: "123456789:secret", ChatID: "42", Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetNotifyStore(store)
+	if err := reg.SetNotifyUpdates("a1", false); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := newFakeNotifier()
+	s.newTelegram = func(string, string) notifier.Notifier { return fake }
+
+	start := time.Now().Add(-time.Hour)
+	base := checker.Status{Hostname: "raspberrypi", CheckedAt: start}
+	base.Packages.UpgradableTotal = 1
+	doJSON(t, s, http.MethodPost, "/report", base, agentHeaders())
+	bumped := checker.Status{Hostname: "raspberrypi", CheckedAt: start.Add(time.Minute)}
+	bumped.Packages.UpgradableTotal = 9
+	doJSON(t, s, http.MethodPost, "/report", bumped, agentHeaders())
+
+	time.Sleep(50 * time.Millisecond)
+	if evs := fake.snapshot(); len(evs) != 0 {
+		t.Fatalf("expected no update notification with NotifyUpdates off, got %#v", evs)
+	}
+}
+
+// TestReportResponseCarriesNotifyUpdates: the agent learns its
+// update-alert toggle from the report response (desired state).
+func TestReportResponseCarriesNotifyUpdates(t *testing.T) {
+	s, reg := newTestServer(t)
+	approvedAgent(t, s, reg, "a1", "web01", "tok")
+
+	rec := doJSON(t, s, http.MethodPost, "/report",
+		checker.Status{Hostname: "web01", CheckedAt: time.Now()}, agentHeaders())
+	if rec.Code != http.StatusOK {
+		t.Fatalf("report: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"notify_updates":true`) {
+		t.Fatalf("expected notify_updates:true by default, got %s", rec.Body.String())
+	}
+
+	if err := reg.SetNotifyUpdates("a1", false); err != nil {
+		t.Fatal(err)
+	}
+	rec = doJSON(t, s, http.MethodPost, "/report",
+		checker.Status{Hostname: "web01", CheckedAt: time.Now()}, agentHeaders())
+	if !strings.Contains(rec.Body.String(), `"notify_updates":false`) {
+		t.Fatalf("expected notify_updates:false after toggle off, got %s", rec.Body.String())
+	}
+}
+
+func TestAdminNotifyPrefEndpoints(t *testing.T) {
+	s, reg := newTestServer(t)
+	approvedAgent(t, s, reg, "a1", "web01", "tok")
+
+	for _, tc := range []struct {
+		action string
+		get    func(AgentRecord) bool
+	}{
+		{"notify-updates", func(r AgentRecord) bool { return r.NotifyUpdates }},
+		{"notify-results", func(r AgentRecord) bool { return r.NotifyResults }},
+	} {
+		rec := doJSON(t, s, http.MethodPost, "/admin/agents/a1/"+tc.action,
+			map[string]bool{"enabled": false}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: %d %s", tc.action, rec.Code, rec.Body.String())
+		}
+		if got, _ := reg.Get("a1"); tc.get(got) {
+			t.Fatalf("%s: toggle did not stick", tc.action)
+		}
+		rec = doJSON(t, s, http.MethodPost, "/admin/agents/a1/"+tc.action,
+			map[string]bool{"enabled": true}, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s re-enable: %d %s", tc.action, rec.Code, rec.Body.String())
+		}
+		if got, _ := reg.Get("a1"); !tc.get(got) {
+			t.Fatalf("%s: re-enable did not stick", tc.action)
+		}
+	}
+
+	rec := doJSON(t, s, http.MethodPost, "/admin/agents/nope/notify-updates",
+		map[string]bool{"enabled": false}, nil)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown host: got %d, want 404", rec.Code)
+	}
+}
