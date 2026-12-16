@@ -106,7 +106,6 @@ func (w *windowsApplier) FullUpgrade(ctx context.Context) (string, error) {
 	return w.Upgrade(ctx)
 }
 
-
 // installWindowsUpdates downloads and installs only the updates whose
 // own KBArticleIDs intersect kbs, or whose own Identity.UpdateID is in
 // updateIDs (used for the rare update with no KB at all -- see
@@ -200,7 +199,9 @@ foreach ($u in $result.Updates) { $targets.Add($u) | Out-Null }
 // on one of those, the aggregate HResult and each target's own
 // individual GetUpdateResult(i) (ResultCode + HResult) are also printed,
 // since the bare aggregate ResultCode alone (as confirmed live) gives no
-// indication of the actual underlying cause.
+// indication of the actual underlying cause. The script translates every
+// numeric code into plain English (keeping the raw code for support logs)
+// so the streamed console output is readable without a lookup table.
 func runWindowsUpdateInstall(ctx context.Context, selectTargets string) (string, error) {
 	script := `
 $ErrorActionPreference = 'Stop'
@@ -217,34 +218,84 @@ $session = New-Object -ComObject Microsoft.Update.Session
 $searcher = $session.CreateUpdateSearcher()
 $result = $searcher.Search('IsInstalled=0 and IsHidden=0')
 ` + selectTargets + `
+# Turn Windows Update's numeric codes into something a human can act on.
+# ResultCode is the OperationResultCode enum (0 not started, 1 in progress,
+# 2 succeeded, 3 succeeded with errors, 4 failed, 5 aborted); HResult is the
+# underlying error (0x8024xxxx / 0x8007xxxx). The raw code is always kept
+# alongside the friendly text so a support log still has the real value.
+function Describe-Result([int]$code) {
+  switch ($code) {
+    0 { 'did not start' }
+    1 { 'is still in progress' }
+    2 { 'succeeded' }
+    3 { 'finished with some errors' }
+    4 { 'failed' }
+    5 { 'was aborted' }
+    default { "returned an unknown result ($code)" }
+  }
+}
+function Describe-HResult($hr) {
+  $hex = '0x{0:X8}' -f $hr
+  switch ($hex) {
+    '0x8024402C' { return " ($hex -- Windows Update could not be reached; check DNS/proxy settings)" }
+    '0x8024401C' { return " ($hex -- Windows Update timed out; try again)" }
+    '0x80240017' { return " ($hex -- update not applicable to this system)" }
+    '0x80240034' { return " ($hex -- download failed; check network and disk space)" }
+    '0x80070005' { return " ($hex -- access denied; the companion must run elevated)" }
+    '0x80070643' { return " ($hex -- the installer failed; retry, or free up disk space)" }
+  }
+  return " ($hex)"
+}
+
 if ($targets.Count -eq 0) {
-  Write-Output 'no matching pending updates found (already installed, or not currently offered)'
+  Write-Output 'No matching pending updates found (already installed, or not currently offered).'
   exit 0
 }
-Write-Output ("found {0} update(s), downloading..." -f $targets.Count)
+Write-Output ("Found {0} update(s) to apply:" -f $targets.Count)
+for ($i = 0; $i -lt $targets.Count; $i++) {
+  Write-Output ("  [{0}] {1}" -f ($i + 1), $targets.Item($i).Title)
+}
+Write-Output ''
+Write-Output 'Downloading (this can take a while; keep the host powered on)...'
 $downloader = $session.CreateUpdateDownloader()
 $downloader.Updates = $targets
 $downloadResult = $downloader.Download()
-Write-Output ("download result code: {0}" -f $downloadResult.ResultCode)
-if ($downloadResult.ResultCode -eq 4 -or $downloadResult.ResultCode -eq 5) {
-  Write-Output ("download HResult: 0x{0:X8}" -f $downloadResult.HResult)
-  Write-Error ("download failed, result code {0}" -f $downloadResult.ResultCode)
+$downloadCode = [int]$downloadResult.ResultCode
+Write-Output ("Download {0} (result code {1})." -f (Describe-Result $downloadCode), $downloadCode)
+if ($downloadCode -eq 4 -or $downloadCode -eq 5) {
+  Write-Output ("  error{0}" -f (Describe-HResult $downloadResult.HResult))
+  Write-Error 'Download failed -- nothing was installed. Fix the error above, then retry.'
   exit 1
 }
-Write-Output 'installing...'
+if ($downloadCode -eq 3) {
+  Write-Output '  Some updates had download errors; install will report them per update.'
+}
+Write-Output ''
+Write-Output 'Installing (this can take a while; keep the host powered on)...'
 $installer = $session.CreateUpdateInstaller()
 $installer.Updates = $targets
 $installResult = $installer.Install()
-Write-Output ("install result code: {0}, reboot required: {1}" -f $installResult.ResultCode, $installResult.RebootRequired)
-if ($installResult.ResultCode -eq 4 -or $installResult.ResultCode -eq 5) {
-  Write-Output ("install HResult: 0x{0:X8}" -f $installResult.HResult)
+$installCode = [int]$installResult.ResultCode
+Write-Output ("Install {0} (result code {1})." -f (Describe-Result $installCode), $installCode)
+if ($installCode -eq 3 -or $installCode -eq 4 -or $installCode -eq 5) {
+  Write-Output ("  overall error{0}" -f (Describe-HResult $installResult.HResult))
+  Write-Output '  Per-update details:'
   for ($i = 0; $i -lt $targets.Count; $i++) {
     $ur = $installResult.GetUpdateResult($i)
-    Write-Output ("  [{0}] {1}: result={2} hresult=0x{3:X8}" -f $i, $targets.Item($i).Title, $ur.ResultCode, $ur.HResult)
+    Write-Output ("    [{0}] {1}" -f ($i + 1), $targets.Item($i).Title)
+    Write-Output ("        install {0} (result code {1}){2}" -f (Describe-Result ([int]$ur.ResultCode)), [int]$ur.ResultCode, (Describe-HResult $ur.HResult))
   }
-  Write-Error ("install failed, result code {0}" -f $installResult.ResultCode)
+}
+if ($installResult.RebootRequired) {
+  Write-Output 'A restart is required to finish applying these updates.'
+} else {
+  Write-Output 'No restart is needed.'
+}
+if ($installCode -eq 4 -or $installCode -eq 5) {
+  Write-Error 'Install failed -- some updates may not have been applied. See the details above.'
   exit 1
 }
+Write-Output 'Done.'
 `
 	cmd := exec.CommandContext(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", script)
 	out, err := runCapped(ctx, cmd)
